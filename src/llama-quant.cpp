@@ -483,11 +483,27 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
     }
 }
 
+// Inkling 2 loads its routed expert down projection at the width stored in the file, so a row that the block size of
+// the target type does not divide is padded with zero columns instead of falling back to another type
+static bool tensor_allows_zero_pad(const llm_arch arch, const ggml_tensor * t) {
+    return (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && strstr(t->name, "ffn_down_exps.weight") != nullptr;
+}
+
+// the row width a tensor is written at for a given type: ne[0], or ne[0] padded with zeros to the type's block size
+static int64_t tensor_padded_ncols(const llm_arch arch, const ggml_tensor * t, const ggml_type type) {
+    const int64_t blck = ggml_blck_size(type);
+    if (!ggml_is_quantized(type) || t->ne[0] % blck == 0 || !tensor_allows_zero_pad(arch, t)) {
+        return t->ne[0];
+    }
+    return GGML_PAD(t->ne[0], blck);
+}
+
 // incompatible tensor shapes are handled here - fallback to a compatible type
 static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tensor * t, const ggml_type target_type) {
     const int64_t ncols = t->ne[0];
     const int64_t qk_k = ggml_blck_size(target_type);
     if (ncols % qk_k == 0) { return target_type; } // this tensor's shape is compatible with this quant
+    if (tensor_padded_ncols(qs.model.arch, t, target_type) != ncols) { return target_type; } // written zero-padded
     ++qs.n_fallback;
     LLAMA_LOG_WARN("warning: %-36s - ncols %6" PRId64 " not divisible by %3" PRId64 " (required for type %7s) ",
         t->name, ncols, qk_k, ggml_type_name(target_type));
@@ -3409,7 +3425,6 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         uint16_t i_split = params->keep_split ? it->idx : 0;
         if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
-        gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
 
@@ -3420,6 +3435,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
             LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
                 __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
+        }
+
+        {
+            // the header carries the width the data is written at
+            ggml_tensor hdr = *tensor;
+            if (metadata[i].allows_quantization) {
+                hdr.ne[0] = tensor_padded_ncols(model->arch, tensor, metadata[i].target_type);
+            }
+            gguf_add_tensor(ctx_outs[i_split].get(), &hdr);
         }
 
         if (metadata[i].target_type != tensor->type && ggml_needs_scale(metadata[i].target_type)) {
@@ -3697,15 +3721,19 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 LLAMA_LOG_INFO("converting to %7s ", ggml_type_name(new_type));
                 fflush(stdout);
 
-                const int64_t n_per_row = tensor->ne[0];
+                const int64_t n_per_row_src = tensor->ne[0];
+                const int64_t n_per_row = tensor_padded_ncols(model->arch, tensor, new_type);
                 const int64_t nrows_per_expert = tensor->ne[1];
                 const int64_t nrows_total = ggml_nrows(tensor);
+                if (n_per_row != n_per_row_src) {
+                    LLAMA_LOG_INFO("(rows zero-padded %" PRId64 " -> %" PRId64 ") ", n_per_row_src, n_per_row);
+                }
 
-                const size_t row_size_src = ggml_row_size(tensor->type, n_per_row);
+                const size_t row_size_src = ggml_row_size(tensor->type, n_per_row_src);
                 const size_t row_size_dst = ggml_row_size(new_type,     n_per_row);
 
                 // process the rows in slabs, so that the buffers stay below max_buf_size
-                const size_t bytes_per_row = row_size_src + row_size_dst + (tensor->type == GGML_TYPE_F32 ? 0 : n_per_row*sizeof(float));
+                const size_t bytes_per_row = row_size_src + row_size_dst + (tensor->type == GGML_TYPE_F32 && n_per_row == n_per_row_src ? 0 : n_per_row*sizeof(float));
                 const int64_t nrows_slab = std::max<int64_t>(1, std::min<int64_t>(nrows_total, max_buf_size/bytes_per_row));
 
                 static constexpr int64_t min_chunk_size = 32 * 512;
@@ -3720,14 +3748,32 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const void * src = load_range(ir*row_size_src, nrows_cur*row_size_src);
 
                     const float * f32_data;
-                    if (tensor->type == GGML_TYPE_F32) {
+                    if (tensor->type == GGML_TYPE_F32 && n_per_row == n_per_row_src) {
                         f32_data = (const float *) src;
-                    } else {
+                    } else if (n_per_row == n_per_row_src) {
                         if (f32_conv_buf.size() < (size_t) nelements_cur) {
                             f32_conv_buf.resize(nelements_cur);
                         }
                         llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
                         f32_data = (const float *) f32_conv_buf.data();
+                    } else {
+                        // copy each row into a wider row whose extra columns are zeros
+                        std::vector<float> rows_src;
+                        const float * rows = (const float *) src;
+                        if (tensor->type != GGML_TYPE_F32) {
+                            rows_src.resize(nrows_cur * n_per_row_src);
+                            llama_tensor_dequantize_impl(tensor->type, src, rows_src.data(), workers, rows_src.size(), nthread);
+                            rows = rows_src.data();
+                        }
+                        if (f32_conv_buf.size() < (size_t) nelements_cur) {
+                            f32_conv_buf.resize(nelements_cur);
+                        }
+                        float * dst = (float *) f32_conv_buf.data();
+                        for (int64_t r = 0; r < nrows_cur; ++r) {
+                            memcpy(dst + r*n_per_row, rows + r*n_per_row_src, n_per_row_src*sizeof(float));
+                            memset(dst + r*n_per_row + n_per_row_src, 0, (n_per_row - n_per_row_src)*sizeof(float));
+                        }
+                        f32_data = dst;
                     }
 
                     if (work.size() < nrows_cur*row_size_dst) {
@@ -3737,7 +3783,19 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
+                    // the importance of a zero column is zero
+                    const float * imatrix_cur = imatrix;
+                    std::vector<float> imatrix_pad;
+                    if (imatrix && n_per_row != n_per_row_src) {
+                        const int64_t n_mat = tensor->ne[2] * tensor->ne[3];
+                        imatrix_pad.assign(n_per_row * n_mat, 0.0f);
+                        for (int64_t m = 0; m < n_mat; ++m) {
+                            memcpy(imatrix_pad.data() + m*n_per_row, imatrix + m*n_per_row_src, n_per_row_src*sizeof(float));
+                        }
+                        imatrix_cur = imatrix_pad.data();
+                    }
+
+                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix_cur, workers, nthread_use);
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;

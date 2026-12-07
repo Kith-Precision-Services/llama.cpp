@@ -81,7 +81,7 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
@@ -153,7 +153,16 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
         layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
-        layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+        {
+            // the down projection may be stored with zero-padded rows (see tensor_padded_ncols in llama-quant.cpp)
+            const std::string name = tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i);
+            const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
+            const int64_t n_ff_down = meta ? meta->ne[0] : n_ff_exp;
+            if (n_ff_down < n_ff_exp) {
+                throw std::runtime_error(format("%s: width %lld is narrower than n_ff_exp %lld", name.c_str(), (long long) n_ff_down, (long long) n_ff_exp));
+            }
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_down, n_embd, n_expert}, 0);
+        }
     }
 }
 

@@ -966,6 +966,42 @@ static std::string get_tmp_gguf_path() {
     return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
 }
 
+// copy a saved model, storing every routed expert down projection with its rows zero-padded to a multiple of pad,
+// as llama-quantize writes them for a block size that does not divide the expert width
+static void write_zero_padded_down_exps(const std::string & src, const std::string & dst, const int64_t pad) {
+    ggml_context * ctx_src = nullptr;
+    gguf_init_params params = { /*no_alloc =*/ false, /*ctx =*/ &ctx_src };
+    gguf_context_ptr gguf_src(gguf_init_from_file(src.c_str(), params));
+    GGML_ASSERT(gguf_src && ctx_src);
+
+    gguf_context_ptr gguf_dst(gguf_init_empty());
+    gguf_set_kv(gguf_dst.get(), gguf_src.get());
+
+    const int64_t n_tensors = gguf_get_n_tensors(gguf_src.get());
+    ggml_init_params ctx_params = { /*mem_size =*/ ggml_get_mem_size(ctx_src)*2 + n_tensors*ggml_tensor_overhead(), /*mem_buffer =*/ nullptr, /*no_alloc =*/ false };
+    ggml_context * ctx_dst = ggml_init(ctx_params);
+    for (int64_t i = 0; i < n_tensors; i++) {
+        ggml_tensor * t = ggml_get_tensor(ctx_src, gguf_get_tensor_name(gguf_src.get(), i));
+        if (strstr(t->name, "ffn_down_exps.weight") == nullptr) {
+            gguf_add_tensor(gguf_dst.get(), t);
+            continue;
+        }
+        GGML_ASSERT(!ggml_is_quantized(t->type) && ggml_is_contiguous(t));
+        ggml_tensor * tp = ggml_new_tensor_3d(ctx_dst, t->type, GGML_PAD(t->ne[0], pad), t->ne[1], t->ne[2]);
+        ggml_set_name(tp, t->name);
+        const size_t row_src = ggml_row_size(t->type, t->ne[0]);
+        const size_t row_dst = ggml_row_size(tp->type, tp->ne[0]);
+        memset(tp->data, 0, ggml_nbytes(tp));
+        for (int64_t r = 0; r < ggml_nrows(t); r++) {
+            memcpy((char *) tp->data + r*row_dst, (const char *) t->data + r*row_src, row_src);
+        }
+        gguf_add_tensor(gguf_dst.get(), tp);
+    }
+    GGML_ASSERT(gguf_write_to_file(gguf_dst.get(), dst.c_str(), false));
+    ggml_free(ctx_dst);
+    ggml_free(ctx_src);
+}
+
 static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
@@ -1668,6 +1704,28 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
 
                         fclose(file);
+
+                        // a routed expert down projection stored zero-padded reads the same as the unpadded one
+                        if (arch == LLM_ARCH_INKLING2 && moe) {
+                            const std::string path_pad = get_tmp_gguf_path();
+                            write_zero_padded_down_exps(path, path_pad, 32);
+                            FILE * file_pad = fopen(path_pad.c_str(), "rb");
+                            GGML_ASSERT(file_pad != nullptr);
+                            {
+                                auto model_and_ctx_pad = get_model_and_ctx(nullptr, file_pad, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                                const std::vector<float> logits_pad = get_logits(
+                                    model_and_ctx_pad.first.get(), model_and_ctx_pad.second.get(), tokens, encode);
+                                // the padded matmul sums the same terms in a different order on some backends
+                                const double nmse_pad = nmse(logits_dev, logits_pad);
+                                if (!(nmse_pad <= 1e-6)) {
+                                    test_ok = false;
+                                    status_roundtrip = "\033[1;31mFAIL\033[0m (pad)";
+                                    LOG_ERR("%s: zero-padded down projection: nmse %.2e\n", __func__, nmse_pad);
+                                }
+                            }
+                            fclose(file_pad);
+                            std::filesystem::remove(path_pad);
+                        }
                         std::filesystem::remove(path);
                     }
                 }
