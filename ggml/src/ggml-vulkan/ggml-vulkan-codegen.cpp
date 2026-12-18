@@ -1375,6 +1375,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             }
             return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
         case GGML_OP_UNARY:
+        case GGML_OP_SCALE:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
             return { f32 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
@@ -1461,6 +1462,7 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
     auto anchor_reads_elementwise = [&](int s) {
         switch (anchor->op) {
             case GGML_OP_UNARY:
+            case GGML_OP_SCALE:
             case GGML_OP_RMS_NORM:
             case GGML_OP_ROPE:
                 return s == 0;

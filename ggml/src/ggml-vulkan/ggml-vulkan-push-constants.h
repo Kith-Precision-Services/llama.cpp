@@ -233,6 +233,12 @@ struct vk_op_sleep_push_constants {
     uint32_t ticks;
 };
 
+struct vk_op_mul_mat_small_k_push_constants {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+};
+
 struct vk_op_fwht_push_constants {
     uint32_t n_rows;
     uint32_t src_offset;

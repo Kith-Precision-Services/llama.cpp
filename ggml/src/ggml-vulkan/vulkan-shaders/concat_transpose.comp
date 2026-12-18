@@ -31,9 +31,11 @@ void main() {
     [[unroll]] for (uint j = 0; j < TILE_DIM; j += gl_WorkGroupSize.y) {
         const uint d1 = row0 + tid_y + j;
         if (d0 < p.ne20 && d1 < p.ne21) {
-            data_d[get_doffset() + d1*p.nb21 + d0*p.nb20] = d0 < p.ne00
-                ? D_TYPE(data_a[get_aoffset() + d1*p.nb01 + d0*p.nb00])
-                : D_TYPE(tile[tid_x][tid_y + j]);
+            if (d0 < p.ne00) {
+                data_d[get_doffset() + d1*p.nb21 + d0*p.nb20] = D_TYPE(data_a[get_aoffset() + d1*p.nb01 + d0*p.nb00]);
+            } else {
+                data_d[get_doffset() + d1*p.nb21 + d0*p.nb20] = D_TYPE(tile[tid_x][tid_y + j]);
+            }
         }
     }
 }
